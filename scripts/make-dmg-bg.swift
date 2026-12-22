@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-let _ = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "1.6.0"
+let _ = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "1.6.1"
 let appName = CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : "Joulelet"
 let outDir = CommandLine.arguments.count > 3 ? CommandLine.arguments[3] : "build"
 

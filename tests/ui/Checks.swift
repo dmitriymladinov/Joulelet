@@ -7,7 +7,15 @@ extension BatteryPanelController {
         let (card, raw) = buildContentView(state: state, health: health, topApps: rows, mode: mode)
         let stack = raw as! NSStackView
         let height = ceil(stack.fittingSize.height + 26)
-        card.setFrameSize(NSSize(width: 336, height: height))
+        // Keep the rounded card at its requested position, with room for the blur.
+        let frame = NSRect(x: 90, y: 80, width: 336, height: height)
+        installCard(card, at: frame)
+        defer { panel.contentView = nil }
+        precondition(!panel.hasShadow && !panel.isOpaque && panel.contentView is PanelShadowContainerView)
+        precondition(panel.convertToScreen(card.convert(card.bounds, to: nil)) == frame)
+        let margin = frame.minY - panel.frame.minY
+        precondition(margin - PanelShadowContainerView.drop >= 4 * PanelShadowContainerView.blur)
+        precondition(frame.minX - panel.frame.minX == margin && panel.frame.maxX - frame.maxX == margin)
         card.layoutSubtreeIfNeeded()
         stack.layoutSubtreeIfNeeded()
         func inspect(_ view: NSView) {
@@ -43,7 +51,6 @@ extension BatteryPanelController {
             precondition(actions == ["power", "monitor", "settings"])
         }
         // Verify tab 2 matches tab 1 height exactly (zero window stretch on switch).
-        cardScreenFrame = NSRect(x: 0, y: 0, width: 336, height: height)
         showingWeek = true
         for row in stack.arrangedSubviews.dropFirst() { row.removeFromSuperview() }
         populate(stack, state: state, health: health, topApps: rows, mode: mode)

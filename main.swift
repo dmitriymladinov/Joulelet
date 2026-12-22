@@ -826,7 +826,17 @@ final class SeparatorView: NSView {
 }
 
 final class PanelShadowContainerView: NSView {
-    let shadowPad: CGFloat
+    // Keep the entire rounded blur inside the transparent window. Four blur
+    // radii plus the vertical offset leave no visible alpha at its edges.
+    static let blur: CGFloat = 8
+    static let drop: CGFloat = 4
+    static let padding = blur * 4 + drop
+    private let shadowPad = PanelShadowContainerView.padding
+
+    static func windowFrame(for card: NSRect) -> NSRect {
+        card.insetBy(dx: -padding, dy: -padding)
+    }
+
     let cornerRadius: CGFloat
     let cardView: NSView
     private let shadowHostLayer = CALayer()
@@ -834,9 +844,8 @@ final class PanelShadowContainerView: NSView {
     private let shadowCutoutMask = CAShapeLayer()
     var onOutsideClick: (() -> Void)?
 
-    init(cardView: NSView, cardSize: NSSize, shadowPad: CGFloat = 24.0, cornerRadius: CGFloat = 16.0) {
+    init(cardView: NSView, cardSize: NSSize, cornerRadius: CGFloat = 16.0) {
         self.cardView = cardView
-        self.shadowPad = shadowPad
         self.cornerRadius = cornerRadius
         let total = NSSize(width: cardSize.width + shadowPad * 2, height: cardSize.height + shadowPad * 2)
         super.init(frame: NSRect(origin: .zero, size: total))
@@ -849,9 +858,9 @@ final class PanelShadowContainerView: NSView {
         shadowCutoutMask.fillRule = .evenOdd
         shadowHostLayer.mask = shadowCutoutMask
         shadowCastLayer.shadowColor = NSColor.black.cgColor
-        shadowCastLayer.shadowOpacity = 0.28
-        shadowCastLayer.shadowRadius = 14.0
-        shadowCastLayer.shadowOffset = CGSize(width: 0, height: -5)
+        shadowCastLayer.shadowOpacity = 0.22
+        shadowCastLayer.shadowRadius = Self.blur
+        shadowCastLayer.shadowOffset = CGSize(width: 0, height: -Self.drop)
         shadowHostLayer.addSublayer(shadowCastLayer)
         layer?.addSublayer(shadowHostLayer)
 
@@ -886,7 +895,7 @@ final class PanelShadowContainerView: NSView {
         shadowCastLayer.shadowPath = cardPath
 
         let cutout = CGMutablePath()
-        cutout.addRect(bounds.insetBy(dx: -40, dy: -40))
+        cutout.addRect(bounds)
         cutout.addPath(cardPath)
         shadowCutoutMask.frame = bounds
         shadowCutoutMask.path = cutout
@@ -940,7 +949,6 @@ final class BatteryPanelController {
     private var visibilityToken: Int = 0
     private var isShowingContextMenu = false
     private let panelWidth: CGFloat = 336
-    private let shadowPad: CGFloat = 24
     private let minWeekHeight: CGFloat = 340
     private var minStackHeight: CGFloat { 39 + minWeekHeight }
     private var minCardHeight: CGFloat { minStackHeight + 26 }
@@ -978,6 +986,7 @@ final class BatteryPanelController {
         panel.animationBehavior = .none
         panel.isOpaque = false
         panel.backgroundColor = .clear
+        // The system shadow can outline the square bounds of a glass view.
         panel.hasShadow = false
         panel.level = .statusBar
         panel.hidesOnDeactivate = false
@@ -989,11 +998,11 @@ final class BatteryPanelController {
     // Build SwiftUI hosts and glass before the first click. Never reuse a card
     // after it has been shown, so tabs and hover state always start clean.
     private var prepared: (state: BatteryState, mode: PercentageMode, health: BatteryHealthInfo,
-                           card: NSView, stack: NSView)?
+                           card: NSView)?
     private func prepare(state: BatteryState, mode: PercentageMode, health: BatteryHealthInfo) {
         guard !isVisible, !panel.isVisible, state.hasBattery else { return }
-        let (card, stack) = buildContentView(state: state, health: health, topApps: energyRows ?? [], mode: mode)
-        prepared = (state, mode, health, card, stack)
+        let (card, _) = buildContentView(state: state, health: health, topApps: energyRows ?? [], mode: mode)
+        prepared = (state, mode, health, card)
     }
 
     func preload(state: BatteryState, mode: PercentageMode) {
@@ -1058,34 +1067,18 @@ final class BatteryPanelController {
 
         showingWeek = false
         let cardView: NSView
-        let stack: NSView
         if let ready = prepared, ready.mode == mode, ready.state == state, ready.health == health {
-            (cardView, stack) = (ready.card, ready.stack)
+            cardView = ready.card
         } else {
-            (cardView, stack) = buildContentView(state: state, health: health, topApps: topApps, mode: mode)
+            (cardView, _) = buildContentView(state: state, health: health, topApps: topApps, mode: mode)
         }
         prepared = nil
-        let cardSize = cardView.frame.size
-        let cardFrame = computeCardFrame(anchorButton: button, size: cardSize)
-        cardScreenFrame = cardFrame
-        let windowFrame = cardFrame.insetBy(dx: -shadowPad, dy: -shadowPad)
-
-        let cornerR: CGFloat = 16.0
-        let wrapper = PanelShadowContainerView(cardView: cardView, cardSize: cardSize, shadowPad: shadowPad, cornerRadius: cornerR)
-        wrapper.onOutsideClick = { [weak self] in self?.close() }
-
+        let cardFrame = computeCardFrame(anchorButton: button, size: cardView.frame.size)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        panel.contentView = wrapper
-        panel.setFrame(windowFrame, display: false)
-        wrapper.layoutSubtreeIfNeeded()
-        cardView.layoutSubtreeIfNeeded()
-        stack.layoutSubtreeIfNeeded()
-        panel.layoutIfNeeded()
+        installCard(cardView, at: cardFrame)
         let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         panel.alphaValue = reduced ? 1 : 0
-        wrapper.layer?.removeAllAnimations()
-        wrapper.layer?.transform = CATransform3DIdentity
         CATransaction.commit()
 
         panel.orderFrontRegardless()
@@ -1105,6 +1098,17 @@ final class BatteryPanelController {
         installDismissMonitors(anchorButton: button)
         Task { @MainActor in await WeekView.preload() }
         if refresh && state.hasBattery { reloadPanelContents() }
+    }
+
+    private func installCard(_ card: NSView, at frame: NSRect) {
+        cardScreenFrame = frame
+        let wrapper = PanelShadowContainerView(cardView: card, cardSize: frame.size)
+        wrapper.onOutsideClick = { [weak self] in self?.close() }
+        panel.setFrame(PanelShadowContainerView.windowFrame(for: frame), display: false)
+        panel.contentView = wrapper
+        panel.layoutIfNeeded()
+        wrapper.layoutSubtreeIfNeeded()
+        card.layoutSubtreeIfNeeded()
     }
 
     private func reloadPanelContents() {
@@ -1145,7 +1149,7 @@ final class BatteryPanelController {
         let target = NSRect(x: cardScreenFrame.origin.x, y: cardScreenFrame.maxY - size.height, width: size.width, height: size.height)
         guard target != cardScreenFrame else { return }
         cardScreenFrame = target
-        let windowFrame = cardScreenFrame.insetBy(dx: -shadowPad, dy: -shadowPad)
+        let windowFrame = PanelShadowContainerView.windowFrame(for: target)
         let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if animated && !reduced {
             NSAnimationContext.runAnimationGroup { ctx in
