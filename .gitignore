@@ -1,0 +1,13 @@
+.DS_Store
+build/
+dist/
+*.dmg
+*.zip
+*.png
+.env
+.env.*
+*.p12
+*.p8
+*.key
+*.mobileprovision
+__pycache__/
