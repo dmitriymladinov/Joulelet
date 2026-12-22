@@ -48,3 +48,4 @@
 "highPower" = "Hohe Leistung";
 "noBattery" = "Keine interne Batterie erkannt";
 "quitJoulelet" = "Joulelet beenden";
+"launchAtLogin" = "Bei Anmeldung öffnen";

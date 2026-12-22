@@ -48,3 +48,4 @@
 "highPower" = "Alto rendimiento";
 "noBattery" = "No se detectó una batería interna";
 "quitJoulelet" = "Salir de Joulelet";
+"launchAtLogin" = "Abrir al iniciar sesión";

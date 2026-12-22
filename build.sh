@@ -4,6 +4,7 @@ cd "$(dirname "$0")"
 target=14.0
 app=dist/Joulelet.app
 bin="$app/Contents/MacOS/Joulelet"
+rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" build
 cp Resources/AppIcon.icns Resources/Assets.car "$app/Contents/Resources/"
 cp -R Resources/*.lproj "$app/Contents/Resources/"

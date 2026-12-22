@@ -48,3 +48,4 @@
 "highPower" = "高功率";
 "noBattery" = "未检测到内置电池";
 "quitJoulelet" = "退出 Joulelet";
+"launchAtLogin" = "登录时打开";

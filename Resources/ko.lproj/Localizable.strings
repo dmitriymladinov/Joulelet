@@ -48,3 +48,4 @@
 "highPower" = "고전력";
 "noBattery" = "내장 배터리를 찾을 수 없습니다";
 "quitJoulelet" = "Joulelet 종료";
+"launchAtLogin" = "로그인 시 열기";

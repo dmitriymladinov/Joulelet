@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import IOKit
 import IOKit.ps
+import ServiceManagement
 import SwiftUI
 
 // MARK: - Models
@@ -43,7 +44,7 @@ struct TopEnergyApp {
 // MARK: - System Readers (Event-driven / On-demand only, background reads)
 
 final class BatteryReader {
-    private typealias FeatureAvailableFn = @convention(c) (CFString, CFString) -> Bool
+    private typealias FeatureAvailableFn = @convention(c) (CFString, CFString) -> DarwinBoolean
     private typealias CopyActivePrefsFn = @convention(c) () -> Unmanaged<CFDictionary>?
     private static let iokitHandle = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY)
     private static let featureAvailableFn: FeatureAvailableFn? = {
@@ -58,7 +59,7 @@ final class BatteryReader {
     static func supportsHighPowerMode(isPluggedIn: Bool) -> Bool {
         guard let fn = featureAvailableFn else { return false }
         let source: CFString = (isPluggedIn ? "AC Power" : "Battery Power") as CFString
-        return fn("HighPowerMode" as CFString, source)
+        return fn("HighPowerMode" as CFString, source).boolValue
     }
 
     static func readEnergyMode(isPluggedIn: Bool, supportsHighPower: Bool, fallbackLowPower: Bool) -> EnergyMode {
@@ -197,6 +198,7 @@ private enum BatteryProbe {
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
         do { try process.run() } catch { return nil }
+        try? pipe.fileHandleForWriting.close()
         let deadline = DispatchWorkItem { [weak process] in
             if let process, process.isRunning { process.terminate() }
         }
@@ -204,7 +206,7 @@ private enum BatteryProbe {
         defer { deadline.cancel() }
         let output = try? pipe.fileHandleForReading.readToEnd()
         process.waitUntilExit()
-        guard process.terminationStatus == 0 else { return nil }
+        guard process.terminationReason == .exit, process.terminationStatus == 0 else { return nil }
         return output
     }
 }
@@ -265,12 +267,64 @@ final class BatteryHealthReader {
     }
 }
 
+struct EnergyRowMetrics: Equatable {
+    let headerSpacing: CGFloat
+    let rowHeight: CGFloat
+    let rowSpacing: CGFloat
+    let bottomSpacing: CGFloat
+    let iconSize: CGFloat
+    let nameFontSize: CGFloat
+    let valueFontSize: CGFloat
+    let cornerRadius: CGFloat
+    let iconTextGap: CGFloat
+
+    static func forCount(_ count: Int) -> EnergyRowMetrics {
+        switch count {
+        case ...2:
+            // 2 rows: 5 + 28 + 2 + 28 + 9 = 72 pt
+            return EnergyRowMetrics(
+                headerSpacing: 5, rowHeight: 28, rowSpacing: 2, bottomSpacing: 9,
+                iconSize: 18, nameFontSize: 13.0, valueFontSize: 12.0,
+                cornerRadius: 8, iconTextGap: 8
+            )
+        case 3:
+            // 3 rows: 4 + 20 + 1 + 20 + 1 + 20 + 6 = 72 pt
+            return EnergyRowMetrics(
+                headerSpacing: 4, rowHeight: 20, rowSpacing: 1, bottomSpacing: 6,
+                iconSize: 15, nameFontSize: 12.0, valueFontSize: 11.0,
+                cornerRadius: 6, iconTextGap: 7
+            )
+        default:
+            // 4 rows: 3 + 16*4 + 0*3 + 5 = 72 pt
+            return EnergyRowMetrics(
+                headerSpacing: 3, rowHeight: 16, rowSpacing: 0, bottomSpacing: 5,
+                iconSize: 12, nameFontSize: 10.5, valueFontSize: 10.0,
+                cornerRadius: 5, iconTextGap: 6
+            )
+        }
+    }
+}
+
 final class EnergyAppsReader {
+    struct Candidate: Equatable {
+        let pid: pid_t
+        let name: String
+        let bundleIdentifier: String?
+        let cpu: Double
+        let rss: Int
+        let isActive: Bool
+    }
+
     private struct Sample {
         let pid: pid_t
         let cpu: Double
+        let rss: Int
         let command: String
     }
+
+    static let minimumCount = 2
+    static let maximumCount = 4
+    static let significantCPUThreshold = 2.0
 
     private static var waiting: (([TopEnergyApp]) -> Void)?
     private static var loading = false
@@ -280,7 +334,7 @@ final class EnergyAppsReader {
         guard !loading else { return }
         loading = true
         DispatchQueue.global(qos: .userInitiated).async {
-            let raw = BatteryProbe.output("/bin/ps", ["-axo", "pid=,pcpu=,comm="], timeout: 3)
+            let raw = BatteryProbe.output("/bin/ps", ["-axo", "pid=,pcpu=,rss=,comm="], timeout: 3)
             let samples = raw.map { parse(String(decoding: $0, as: UTF8.self)) } ?? []
             DispatchQueue.main.async {
                 loading = false
@@ -293,26 +347,52 @@ final class EnergyAppsReader {
 
     private static func parse(_ text: String) -> [Sample] {
         text.split(separator: "\n").compactMap { line in
-            let parts = line.split(maxSplits: 2, omittingEmptySubsequences: true, whereSeparator: { $0.isWhitespace })
-            guard parts.count == 3, let pid = pid_t(parts[0]), pid > 0,
+            let parts = line.split(maxSplits: 3, omittingEmptySubsequences: true, whereSeparator: { $0.isWhitespace })
+            guard parts.count == 4, let pid = pid_t(parts[0]), pid > 0,
                   let cpu = Double(parts[1].replacingOccurrences(of: ",", with: ".")),
-                  cpu.isFinite, cpu >= 0.1, cpu < 1_000_000 else { return nil }
-            return Sample(pid: pid, cpu: cpu, command: String(parts[2]).trimmingCharacters(in: .whitespaces))
+                  cpu.isFinite, cpu >= 0, cpu < 1_000_000,
+                  let rss = Int(parts[2]), rss >= 0 else { return nil }
+            return Sample(pid: pid, cpu: cpu, rss: rss, command: String(parts[3]).trimmingCharacters(in: .whitespaces))
         }
     }
 
-    private static func topApps(_ samples: [Sample], limit: Int = 4) -> [TopEnergyApp] {
-        let running = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular && !$0.isTerminated }
+    static func rankAndSelect(_ candidates: [Candidate],
+                              minimum: Int = minimumCount,
+                              limit: Int = maximumCount,
+                              threshold: Double = significantCPUThreshold) -> [Candidate] {
+        let sorted = candidates.sorted { lhs, rhs in
+            if abs(lhs.cpu - rhs.cpu) > 0.0001 { return lhs.cpu > rhs.cpu }
+            let lhsFinder = lhs.bundleIdentifier == "com.apple.finder"
+            let rhsFinder = rhs.bundleIdentifier == "com.apple.finder"
+            if lhsFinder != rhsFinder { return !lhsFinder }
+            if lhs.rss != rhs.rss { return lhs.rss > rhs.rss }
+            if lhs.isActive != rhs.isActive { return lhs.isActive }
+            return lhs.pid < rhs.pid
+        }
+        let significant = sorted.prefix(limit).filter { $0.cpu >= threshold }.count
+        let target = min(sorted.count, max(minimum, min(limit, significant)))
+        return Array(sorted.prefix(target))
+    }
+
+    private static func collectCandidates(for apps: [NSRunningApplication],
+                                          samples: [Sample]) -> [(candidate: Candidate, app: NSRunningApplication)] {
         var bundleToApp: [String: NSRunningApplication] = [:]
         var pidToApp: [pid_t: NSRunningApplication] = [:]
-        for app in running {
+        var totals: [pid_t: (cpu: Double, rss: Int, app: NSRunningApplication)] = [:]
+
+        for app in apps {
+            guard app.bundleIdentifier != Bundle.main.bundleIdentifier,
+                  let name = app.localizedName, !name.isEmpty else { continue }
             pidToApp[app.processIdentifier] = app
-            if let path = app.bundleURL?.path { bundleToApp[path] = app }
+            totals[app.processIdentifier] = (0, 0, app)
+            if let url = app.bundleURL {
+                bundleToApp[url.path] = app
+                bundleToApp[url.standardizedFileURL.path] = app
+            }
         }
 
-        var totals: [String: (cpu: Double, app: NSRunningApplication)] = [:]
         for sample in samples {
-            let (pid, cpu, comm) = (sample.pid, sample.cpu, sample.command)
+            let (pid, cpu, rss, comm) = (sample.pid, sample.cpu, sample.rss, sample.command)
             var owner: NSRunningApplication? = pidToApp[pid]
             if owner == nil, let range = comm.range(of: ".app/") {
                 let candidateBundle = String(comm[..<range.lowerBound]) + ".app"
@@ -324,34 +404,74 @@ final class EnergyAppsReader {
                     }
                 }
             }
-            guard let app = owner,
-                  app.bundleIdentifier != Bundle.main.bundleIdentifier,
-                  let name = app.localizedName, !name.isEmpty else { continue }
-
-            let key = String(app.processIdentifier)
-            if let existing = totals[key] {
-                totals[key] = (existing.cpu + cpu, app)
-            } else {
-                totals[key] = (cpu, app)
-            }
+            guard let app = owner, let existing = totals[app.processIdentifier] else { continue }
+            totals[app.processIdentifier] = (existing.cpu + cpu, existing.rss + rss, app)
         }
 
-        let sorted = totals.values
-            .filter { $0.cpu >= 2.0 }
-            .sorted { $0.cpu == $1.cpu ? $0.app.processIdentifier < $1.app.processIdentifier : $0.cpu > $1.cpu }
-            .prefix(limit)
+        return totals.values.map { entry in
+            let c = Candidate(
+                pid: entry.app.processIdentifier,
+                name: entry.app.localizedName ?? "App",
+                bundleIdentifier: entry.app.bundleIdentifier,
+                cpu: entry.cpu,
+                rss: entry.rss,
+                isActive: entry.app.isActive
+            )
+            return (c, entry.app)
+        }
+    }
 
-        return sorted.map { entry in
+    private static func isTopLevelFallbackApp(_ app: NSRunningApplication, userAppsDir: String) -> Bool {
+        guard app.activationPolicy == .accessory,
+              !app.isTerminated,
+              app.bundleIdentifier != Bundle.main.bundleIdentifier,
+              let name = app.localizedName, !name.isEmpty,
+              let url = app.bundleURL?.standardizedFileURL,
+              url.pathExtension == "app" else { return false }
+        let path = url.path
+        guard path.hasPrefix("/Applications/")
+            || path.hasPrefix(userAppsDir)
+            || path.hasPrefix("/System/Applications/") else { return false }
+        return !String(path.dropLast(4)).contains(".app/")
+    }
+
+    private static func topApps(_ samples: [Sample], limit: Int = maximumCount) -> [TopEnergyApp] {
+        let allRunning = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }
+        let regularApps = allRunning.filter { $0.activationPolicy == .regular }
+        let regularEntries = collectCandidates(for: regularApps, samples: samples)
+        var appByPID: [pid_t: NSRunningApplication] = [:]
+        for item in regularEntries { appByPID[item.candidate.pid] = item.app }
+
+        var chosen = rankAndSelect(regularEntries.map(\.candidate), minimum: minimumCount, limit: limit)
+
+        if chosen.count < minimumCount {
+            let userAppsDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path + "/"
+            let fallbackApps = allRunning.filter { isTopLevelFallbackApp($0, userAppsDir: userAppsDir) }
+            let fallbackEntries = collectCandidates(for: fallbackApps, samples: samples)
+            for item in fallbackEntries { appByPID[item.candidate.pid] = item.app }
+            let existingPIDs = Set(chosen.map(\.pid))
+            let extraNeeded = minimumCount - chosen.count
+            let extras = rankAndSelect(
+                fallbackEntries.map(\.candidate).filter { !existingPIDs.contains($0.pid) },
+                minimum: extraNeeded,
+                limit: extraNeeded,
+                threshold: .infinity
+            )
+            chosen = rankAndSelect(chosen + extras, minimum: minimumCount, limit: limit)
+        }
+
+        return chosen.map { entry in
+            let runningApp = appByPID[entry.pid]
             var icon: NSImage? = nil
-            if let src = entry.app.icon?.copy() as? NSImage {
-                src.size = NSSize(width: 18, height: 18)
+            if let src = runningApp?.icon?.copy() as? NSImage {
+                src.size = NSSize(width: 32, height: 32)
                 icon = src
             }
             return TopEnergyApp(
-                name: entry.app.localizedName ?? "App",
+                name: entry.name,
                 cpuPercent: entry.cpu,
                 icon: icon,
-                app: entry.app
+                app: runningApp
             )
         }
     }
@@ -423,6 +543,8 @@ final class LowPowerController {
 final class JouleletRenderer {
     static let batteryWidth: CGFloat = 25.5
     static let barHeight: CGFloat = 14.0
+    static let menuBarHeight: CGFloat = 22.0
+    static let menuBarHorizontalPadding: CGFloat = 4.0
     private static let insideFont2: NSFont = {
         let base = NSFont.systemFont(ofSize: 9.3, weight: .bold)
         return base.fontDescriptor.withDesign(.rounded).flatMap { NSFont(descriptor: $0, size: 9.3) } ?? base
@@ -439,34 +561,85 @@ final class JouleletRenderer {
             || state.percent <= 20
     }
 
-    static func icon(for state: BatteryState, appearance: NSAppearance? = nil, inside: Bool = false) -> NSImage {
-        let usesAccentFill = hasAccentFill(for: state)
-        let extra: CGFloat = inside && (state.isCharging || state.isPluggedIn) ? 10 : 0
-        let image = NSImage(size: NSSize(width: batteryWidth + extra, height: barHeight), flipped: false) { _ in
-            guard let cg = NSGraphicsContext.current?.cgContext else { return false }
-            cg.setAllowsAntialiasing(true)
-            cg.setShouldAntialias(true)
-            let drawBlock = {
-                drawBattery(in: cg, originX: 0.0, state: state, usesAccentFill: usesAccentFill, inside: inside)
+    private static func renderBitmapImage(size: NSSize, isTemplate: Bool, appearance: NSAppearance?, menuBarHitFill: Bool = false, draw: (CGContext) -> Void) -> NSImage {
+        let padX: CGFloat = menuBarHitFill ? menuBarHorizontalPadding : 0.0
+        let padY: CGFloat = menuBarHitFill ? round((menuBarHeight - size.height) / 2.0 * 2.0) / 2.0 : 0.0
+        let canvas = menuBarHitFill
+            ? NSSize(width: ceil((size.width + padX * 2.0) * 2.0) / 2.0, height: menuBarHeight)
+            : size
+        let image = NSImage(size: canvas)
+        for scale in [1, 2] {
+            let pw = max(1, Int(ceil(canvas.width * CGFloat(scale))))
+            let ph = max(1, Int(ceil(canvas.height * CGFloat(scale))))
+            guard let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: pw,
+                pixelsHigh: ph,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+            ) else { continue }
+            rep.size = canvas
+            NSGraphicsContext.saveGraphicsState()
+            if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+                NSGraphicsContext.current = ctx
+                let cg = ctx.cgContext
+                cg.setAllowsAntialiasing(true)
+                cg.setShouldAntialias(true)
+                cg.setShouldSmoothFonts(true)
+                cg.saveGState()
+                if padX != 0 || padY != 0 {
+                    cg.translateBy(x: padX, y: padY)
+                }
+                if let appearance {
+                    appearance.performAsCurrentDrawingAppearance { draw(cg) }
+                } else {
+                    draw(cg)
+                }
+                cg.restoreGState()
+                if menuBarHitFill {
+                    // Imperceptible 1/255 alpha backing keeps every pixel inside the status item
+                    // opaque to WindowServer hit-testing during Command-drag.
+                    cg.saveGState()
+                    cg.setBlendMode(.destinationOver)
+                    cg.setFillColor(NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 1.0 / 255.0).cgColor)
+                    cg.fill(CGRect(origin: .zero, size: canvas))
+                    cg.restoreGState()
+                }
             }
-            if let appearance {
-                appearance.performAsCurrentDrawingAppearance(drawBlock)
-            } else {
-                drawBlock()
-            }
-            return true
+            NSGraphicsContext.restoreGraphicsState()
+            image.addRepresentation(rep)
         }
-        image.isTemplate = !usesAccentFill
+        image.isTemplate = isTemplate
         return image
     }
 
-    static func statusBarImage(for state: BatteryState, mode: PercentageMode, appearance: NSAppearance? = nil) -> NSImage {
-        if !state.hasBattery, let unknown = NSImage(systemSymbolName: "battery.0percent", accessibilityDescription: L.text("noBattery")) {
-            unknown.size = NSSize(width: batteryWidth, height: barHeight)
-            unknown.isTemplate = true
-            return unknown
+    static func icon(for state: BatteryState, appearance: NSAppearance? = nil, inside: Bool = false, menuBarHitFill: Bool = false) -> NSImage {
+        let usesAccentFill = hasAccentFill(for: state)
+        let extra: CGFloat = inside && (state.isCharging || state.isPluggedIn) ? 10 : 0
+        let size = NSSize(width: batteryWidth + extra, height: barHeight)
+        return renderBitmapImage(size: size, isTemplate: !usesAccentFill, appearance: appearance, menuBarHitFill: menuBarHitFill) { cg in
+            drawBattery(in: cg, originX: 0.0, state: state, usesAccentFill: usesAccentFill, inside: inside)
         }
-        if mode != .beside { return icon(for: state, appearance: appearance, inside: mode == .inside) }
+    }
+
+    static func statusBarImage(for state: BatteryState, mode: PercentageMode, appearance: NSAppearance? = nil, menuBarHitFill: Bool = false) -> NSImage {
+        if !state.hasBattery, let unknown = NSImage(systemSymbolName: "battery.0percent", accessibilityDescription: L.text("noBattery")) {
+            let size = NSSize(width: batteryWidth, height: barHeight)
+            if !menuBarHitFill {
+                unknown.size = size
+                unknown.isTemplate = true
+                return unknown
+            }
+            return renderBitmapImage(size: size, isTemplate: true, appearance: appearance, menuBarHitFill: true) { _ in
+                unknown.draw(in: NSRect(origin: .zero, size: size))
+            }
+        }
+        if mode != .beside { return icon(for: state, appearance: appearance, inside: mode == .inside, menuBarHitFill: menuBarHitFill) }
 
         let usesAccentFill = hasAccentFill(for: state)
         let font = NSFont.monospacedDigitSystemFont(ofSize: 12.0, weight: .medium)
@@ -478,33 +651,19 @@ final class JouleletRenderer {
         let inkW = ceil(inkBounds.width * 2.0) / 2.0
         let innerGap: CGFloat = 4.0
         let totalW = ceil((inkW + innerGap + batteryWidth + 0.5) * 2.0) / 2.0
+        let size = NSSize(width: totalW, height: barHeight)
 
-        let image = NSImage(size: NSSize(width: totalW, height: barHeight), flipped: false) { _ in
-            guard let cg = NSGraphicsContext.current?.cgContext else { return false }
-            cg.setAllowsAntialiasing(true)
-            cg.setShouldAntialias(true)
-            cg.setShouldSmoothFonts(true)
-
-            let drawBlock = {
-                let textColor: NSColor = usesAccentFill ? NSColor.labelColor : NSColor.black
-                let attr = NSAttributedString(string: pctStr, attributes: [
-                    .font: font,
-                    .foregroundColor: textColor,
-                ])
-                // Exact vertical center: baseline = textY - descender, capMid = baseline + capHeight/2 == 7.0
-                let textY = round((barHeight / 2.0 + font.descender - font.capHeight / 2.0) * 2.0) / 2.0
-                attr.draw(at: NSPoint(x: -leftBearing, y: textY))
-                drawBattery(in: cg, originX: inkW + innerGap, state: state, usesAccentFill: usesAccentFill)
-            }
-            if let appearance {
-                appearance.performAsCurrentDrawingAppearance(drawBlock)
-            } else {
-                drawBlock()
-            }
-            return true
+        return renderBitmapImage(size: size, isTemplate: !usesAccentFill, appearance: appearance, menuBarHitFill: menuBarHitFill) { cg in
+            let textColor: NSColor = usesAccentFill ? NSColor.labelColor : NSColor.black
+            let attr = NSAttributedString(string: pctStr, attributes: [
+                .font: font,
+                .foregroundColor: textColor,
+            ])
+            // Exact vertical center: baseline = textY - descender, capMid = baseline + capHeight/2 == 7.0
+            let textY = round((barHeight / 2.0 + font.descender - font.capHeight / 2.0) * 2.0) / 2.0
+            attr.draw(at: NSPoint(x: -leftBearing, y: textY))
+            drawBattery(in: cg, originX: inkW + innerGap, state: state, usesAccentFill: usesAccentFill)
         }
-        image.isTemplate = !usesAccentFill
-        return image
     }
 
     private static func drawBattery(in cg: CGContext, originX: CGFloat, state: BatteryState, usesAccentFill: Bool, inside: Bool = false) {
@@ -650,6 +809,28 @@ final class InteractiveHoverRow: NSView {
 
     deinit {
         pendingSingleClick?.cancel()
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func isAccessibilityElement() -> Bool { true }
+
+    override func accessibilityRole() -> NSAccessibility.Role? { .button }
+
+    override func accessibilityLabel() -> String? {
+        subviews.compactMap { ($0 as? NSTextField)?.stringValue }
+            .filter { !$0.isEmpty }
+            .joined(separator: ", ")
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        onClick?()
+        return true
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateFill()
     }
 
     override func updateTrackingAreas() {
@@ -825,6 +1006,279 @@ final class SeparatorView: NSView {
     }
 }
 
+enum LaunchAtLogin {
+    private static let initializedKey = "launchAtLoginInitialized"
+
+    static var isEnabled: Bool {
+        #if UI_TESTS
+        return false
+        #else
+        return SMAppService.mainApp.status == .enabled
+        #endif
+    }
+
+    static func enableByDefaultIfNeeded() {
+        #if !UI_TESTS
+        guard !UserDefaults.standard.bool(forKey: initializedKey) else { return }
+        let bundleURL = Bundle.main.bundleURL.standardizedFileURL
+        let path = bundleURL.path
+        let userApps = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path + "/"
+        guard bundleURL.pathExtension == "app",
+              path.hasPrefix("/Applications/") || path.hasPrefix(userApps) else { return }
+        UserDefaults.standard.set(true, forKey: initializedKey)
+        if SMAppService.mainApp.status != .enabled {
+            try? SMAppService.mainApp.register()
+        }
+        #endif
+    }
+
+    @discardableResult
+    static func setEnabled(_ enable: Bool) -> Bool {
+        #if UI_TESTS
+        return enable
+        #else
+        UserDefaults.standard.set(true, forKey: initializedKey)
+        do {
+            if enable {
+                if SMAppService.mainApp.status != .enabled {
+                    try SMAppService.mainApp.register()
+                }
+            } else {
+                if SMAppService.mainApp.status == .enabled || SMAppService.mainApp.status == .requiresApproval {
+                    try SMAppService.mainApp.unregister()
+                }
+            }
+        } catch {
+            if enable && SMAppService.mainApp.status == .requiresApproval {
+                SMAppService.openSystemSettingsLoginItems()
+            }
+        }
+        return SMAppService.mainApp.status == .enabled
+        #endif
+    }
+}
+
+final class LaunchAtLoginButton: NSView {
+    private var trackingArea: NSTrackingArea?
+    private var systemColorsObserver: NSObjectProtocol?
+    private var hovered = false
+    private var pressed = false
+    var isOn: Bool = false {
+        didSet {
+            needsDisplay = true
+            setAccessibilityValue(isOn ? 1 : 0)
+        }
+    }
+    var onClick: (() -> Void)?
+
+    override init(frame frameRect: NSRect = NSRect(x: 0, y: 0, width: 28, height: 28)) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        systemColorsObserver = NotificationCenter.default.addObserver(
+            forName: NSColor.systemColorsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.needsDisplay = true
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        if let observer = systemColorsObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    override var intrinsicContentSize: NSSize { NSSize(width: 28, height: 28) }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func isAccessibilityElement() -> Bool { true }
+
+    override func accessibilityPerformPress() -> Bool {
+        onClick?()
+        return true
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let ta = trackingArea { removeTrackingArea(ta) }
+        trackingArea = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        if let ta = trackingArea { addTrackingArea(ta) }
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        hovered = true
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hovered = false
+        pressed = false
+        needsDisplay = true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        pressed = true
+        needsDisplay = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let wasPressed = pressed
+        pressed = false
+        needsDisplay = true
+        let p = convert(event.locationInWindow, from: nil)
+        guard wasPressed && bounds.contains(p) else { return }
+        onClick?()
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let cg = NSGraphicsContext.current?.cgContext else { return }
+        cg.setAllowsAntialiasing(true)
+        cg.setShouldAntialias(true)
+
+        if isOn {
+            let alpha: CGFloat = pressed ? 0.80 : (hovered ? 0.90 : 1.0)
+            NSColor.controlAccentColor.withAlphaComponent(alpha).setFill()
+        } else {
+            let alpha: CGFloat = pressed ? 0.26 : (hovered ? 0.19 : 0.11)
+            NSColor.labelColor.withAlphaComponent(alpha).setFill()
+        }
+        NSBezierPath(ovalIn: bounds).fill()
+
+        let glyphColor: NSColor = isOn
+            ? NSColor.white
+            : NSColor.labelColor.withAlphaComponent(pressed ? 1.0 : (hovered ? 0.96 : 0.78))
+
+        // Crisp clockwise circular launch arrow stroke-matched to PowerQuitButton
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        let radius: CGFloat = 4.9
+        let startAngle: CGFloat = -16.0 * .pi / 180.0
+        let endAngle: CGFloat = 46.0 * .pi / 180.0
+
+        cg.setStrokeColor(glyphColor.cgColor)
+        cg.setLineWidth(1.9)
+        cg.setLineCap(.round)
+        cg.setLineJoin(.round)
+
+        let arc = CGMutablePath()
+        arc.addArc(center: center, radius: radius, startAngle: startAngle, endAngle: endAngle, clockwise: true)
+        cg.addPath(arc)
+        cg.strokePath()
+
+        let tip = CGPoint(x: center.x + radius * cos(endAngle), y: center.y + radius * sin(endAngle))
+        let arrow = CGMutablePath()
+        arrow.move(to: CGPoint(x: tip.x - 3.2, y: tip.y - 0.1))
+        arrow.addLine(to: tip)
+        arrow.addLine(to: CGPoint(x: tip.x - 0.1, y: tip.y + 3.2))
+        cg.addPath(arrow)
+        cg.strokePath()
+    }
+}
+
+final class PowerQuitButton: NSView {
+    private var trackingArea: NSTrackingArea?
+    private var hovered = false
+    private var pressed = false
+    var onClick: (() -> Void)?
+
+    override init(frame frameRect: NSRect = NSRect(x: 0, y: 0, width: 28, height: 28)) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var intrinsicContentSize: NSSize { NSSize(width: 28, height: 28) }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func isAccessibilityElement() -> Bool { true }
+
+    override func accessibilityPerformPress() -> Bool {
+        onClick?()
+        return true
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let ta = trackingArea { removeTrackingArea(ta) }
+        trackingArea = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        if let ta = trackingArea { addTrackingArea(ta) }
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        hovered = true
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hovered = false
+        pressed = false
+        needsDisplay = true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        pressed = true
+        needsDisplay = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let wasPressed = pressed
+        pressed = false
+        needsDisplay = true
+        let p = convert(event.locationInWindow, from: nil)
+        guard wasPressed && bounds.contains(p) else { return }
+        onClick?()
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let cg = NSGraphicsContext.current?.cgContext else { return }
+        cg.setAllowsAntialiasing(true)
+        cg.setShouldAntialias(true)
+
+        let bgAlpha: CGFloat = pressed ? 0.26 : (hovered ? 0.19 : 0.11)
+        NSColor.labelColor.withAlphaComponent(bgAlpha).setFill()
+        NSBezierPath(ovalIn: bounds).fill()
+
+        let glyphAlpha: CGFloat = pressed ? 1.0 : (hovered ? 0.96 : 0.78)
+        let glyphColor = NSColor.labelColor.withAlphaComponent(glyphAlpha)
+
+        // Crisp rounded-cap power icon matching macOS Control Center aesthetics
+        let center = CGPoint(x: bounds.midX, y: bounds.midY - 0.5)
+        let radius: CGFloat = 5.0
+        let startAngle: CGFloat = (90.0 + 38.0) * .pi / 180.0
+        let endAngle: CGFloat = (90.0 - 38.0) * .pi / 180.0
+
+        cg.setStrokeColor(glyphColor.cgColor)
+        cg.setLineWidth(2.0)
+        cg.setLineCap(.round)
+
+        let arc = CGMutablePath()
+        arc.addArc(center: center, radius: radius, startAngle: startAngle, endAngle: endAngle, clockwise: false)
+        cg.addPath(arc)
+        cg.strokePath()
+
+        let stem = CGMutablePath()
+        stem.move(to: CGPoint(x: center.x, y: center.y + 1.0))
+        stem.addLine(to: CGPoint(x: center.x, y: center.y + radius + 1.3))
+        cg.addPath(stem)
+        cg.strokePath()
+    }
+}
+
 final class PanelShadowContainerView: NSView {
     // Keep the entire rounded blur inside the transparent window. Four blur
     // radii plus the vertical offset leave no visible alpha at its edges.
@@ -933,7 +1387,7 @@ final class BatteryPanelWindow: NSPanel {
 }
 
 enum MenuMotion {
-    static let duration: TimeInterval = 0.10
+    static let duration: TimeInterval = 0
     static func remaining(since start: TimeInterval, now: TimeInterval, reduced: Bool) -> TimeInterval {
         reduced ? 0 : max(0, duration - max(0, now - start))
     }
@@ -946,6 +1400,8 @@ final class BatteryPanelController {
     private var globalMonitor: Any?
     private var localKeyMonitor: Any?
     private var isVisible = false
+    private var isPanelPresented = false
+    private var pendingShowFallback: DispatchWorkItem?
     private var visibilityToken: Int = 0
     private var isShowingContextMenu = false
     private let panelWidth: CGFloat = 336
@@ -957,8 +1413,11 @@ final class BatteryPanelController {
     var onToggleLowPower: (() -> Void)?
     var onSelectEnergyMode: ((EnergyMode) -> Void)?
     var onModeChange: ((PercentageMode) -> Void)?
+    var onToggleLaunchAtLogin: ((Bool) -> Bool)?
+    var readLaunchAtLogin: (() -> Bool)?
     var onOpenActivityMonitor: (() -> Void)?
     var onOpenBatterySettings: (() -> Void)?
+    var onQuit: (() -> Void)?
     var onActivateApp: ((NSRunningApplication) -> Void)?
     var onVisibilityChanged: ((Bool) -> Void)?
     var usesSystemMenuTracking = false
@@ -966,6 +1425,7 @@ final class BatteryPanelController {
     private weak var pctLabel: NSTextField?
     private weak var sourceLabel: NSTextField?
     private weak var metaLabel: NSTextField?
+    private weak var launchButton: LaunchAtLoginButton?
     private var energyBadges: [EnergyModeBadgeView] = []
     private var lastState: BatteryState?
     private var lastHealth: BatteryHealthInfo?
@@ -978,7 +1438,7 @@ final class BatteryPanelController {
 
     init() {
         panel = BatteryPanelWindow(
-            contentRect: NSRect(x: 0, y: 0, width: panelWidth, height: 220),
+            contentRect: NSRect(x: 0, y: 0, width: panelWidth, height: 405),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -993,31 +1453,61 @@ final class BatteryPanelController {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
     }
 
+    deinit {
+        pendingShowFallback?.cancel()
+        removeDismissMonitors()
+    }
+
     var isShown: Bool { isVisible }
 
     // Build SwiftUI hosts and glass before the first click. Never reuse a card
     // after it has been shown, so tabs and hover state always start clean.
-    private var prepared: (state: BatteryState, mode: PercentageMode, health: BatteryHealthInfo,
-                           card: NSView)?
+    private var prepared: (mode: PercentageMode, supportsHighPower: Bool, hasBattery: Bool,
+                           reduceTransparency: Bool, rowSignature: [String],
+                           card: NSView, stack: NSStackView,
+                           pctLabel: NSTextField?, sourceLabel: NSTextField?, metaLabel: NSTextField?,
+                           launchButton: LaunchAtLoginButton?,
+                           energyBadges: [EnergyModeBadgeView])?
     private func prepare(state: BatteryState, mode: PercentageMode, health: BatteryHealthInfo) {
         guard !isVisible, !panel.isVisible, state.hasBattery else { return }
-        let (card, _) = buildContentView(state: state, health: health, topApps: energyRows ?? [], mode: mode)
-        prepared = (state, mode, health, card)
+        let rows = energyRows ?? []
+        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        let (card, rawStack) = buildContentView(state: state, health: health, topApps: rows, mode: mode)
+        guard let stack = rawStack as? NSStackView else { return }
+        prepared = (mode, state.supportsHighPower, state.hasBattery, reduceTransparency, Self.rowSignature(rows),
+                    card, stack, pctLabel, sourceLabel, metaLabel, launchButton, energyBadges)
     }
 
     func preload(state: BatteryState, mode: PercentageMode) {
         guard !isVisible, state.hasBattery else { return }
         let health = BatteryHealthReader.readCached { [weak self] health in
-            self?.prepare(state: state, mode: mode, health: health)
+            guard let self else { return }
+            self.lastHealth = health
+            if self.energyRows != nil {
+                self.prepare(state: self.lastState ?? state, mode: self.lastMode, health: health)
+            }
         }
+        lastState = state
+        lastMode = mode
         lastHealth = health
         EnergyAppsReader.load { [weak self] rows in
             guard let self, self.energyRows == nil else { return }
             self.energyRows = rows
             self.energyUpdated = ProcessInfo.processInfo.systemUptime
-            self.prepare(state: state, mode: mode, health: self.prepared?.health ?? health)
+            self.prepare(state: self.lastState ?? state, mode: self.lastMode, health: self.lastHealth ?? health)
         }
         Task { @MainActor in await WeekView.preload() }
+    }
+
+    private func updateLiveLabels(state: BatteryState, health: BatteryHealthInfo?) {
+        for badge in energyBadges {
+            badge.isOn = state.supportsHighPower ? (badge.mode == state.energyMode) : state.isLowPowerMode
+        }
+        pctLabel?.stringValue = state.percentageText
+        sourceLabel?.stringValue = powerSourceText(for: state)
+        if let health {
+            metaLabel?.stringValue = metadataText(for: state, health: health)
+        }
     }
 
     func toggle(relativeTo button: NSStatusBarButton, state: BatteryState, mode: PercentageMode) {
@@ -1033,24 +1523,21 @@ final class BatteryPanelController {
         let capabilitiesChanged = lastState?.supportsHighPower != state.supportsHighPower || lastState?.hasBattery != state.hasBattery
         lastState = state
         lastMode = mode
+        guard isPanelPresented else { return }
         if capabilitiesChanged && !showingWeek {
             applyRows(energyRows ?? [])
             return
         }
-        for badge in energyBadges {
-            badge.isOn = state.supportsHighPower ? (badge.mode == state.energyMode) : state.isLowPowerMode
-        }
-        pctLabel?.stringValue = state.percentageText
-        sourceLabel?.stringValue = powerSourceText(for: state)
-        if let health = lastHealth {
-            metaLabel?.stringValue = metadataText(for: state, health: health)
-        }
+        updateLiveLabels(state: state, health: lastHealth)
         if !showingWeek { relayout() }
     }
 
     func show(relativeTo button: NSStatusBarButton, state: BatteryState, mode: PercentageMode) {
-        let started = CACurrentMediaTime()
+        pendingShowFallback?.cancel()
+        pendingShowFallback = nil
         visibilityToken += 1
+        isVisible = true
+        isPanelPresented = false
         lastState = state
         lastMode = mode
         lastAnchorButton = button
@@ -1058,17 +1545,79 @@ final class BatteryPanelController {
         let health = BatteryHealthReader.readCached { [weak self] health in
             guard let self, self.isVisible, self.visibilityToken == token, let current = self.lastState else { return }
             self.lastHealth = health
+            guard self.isPanelPresented else { return }
             self.metaLabel?.stringValue = self.metadataText(for: current, health: health)
             if !self.showingWeek { self.relayout() }
         }
         lastHealth = health
-        let refresh = ProcessInfo.processInfo.systemUptime - energyUpdated > 2
-        let topApps = energyRows ?? []
+        let refresh = state.hasBattery && (ProcessInfo.processInfo.systemUptime - energyUpdated > 2)
+        guard refresh else {
+            presentPanel(relativeTo: button, state: state, mode: mode, health: health, topApps: energyRows ?? [])
+            return
+        }
 
+        // Refresh top energy apps before showing (~20 ms) so the compact window opens
+        // immediately at its exact final height without empty padding or post-open resizing.
+        energyRequest += 1
+        let request = energyRequest
+        let fallback = DispatchWorkItem { [weak self, weak button] in
+            guard let self, let button, self.isVisible, !self.isPanelPresented, self.visibilityToken == token else { return }
+            self.pendingShowFallback = nil
+            self.presentPanel(relativeTo: button,
+                              state: self.lastState ?? state,
+                              mode: self.lastMode,
+                              health: self.lastHealth ?? health,
+                              topApps: self.energyRows ?? [])
+        }
+        pendingShowFallback = fallback
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: fallback)
+        EnergyAppsReader.load { [weak self, weak button] rows in
+            guard let self, self.isVisible, self.visibilityToken == token, self.energyRequest == request else { return }
+            self.pendingShowFallback?.cancel()
+            self.pendingShowFallback = nil
+            let changed = self.energyRows == nil || Self.rowSignature(self.energyRows ?? []) != Self.rowSignature(rows)
+            self.energyRows = rows
+            self.energyUpdated = ProcessInfo.processInfo.systemUptime
+            if !self.isPanelPresented {
+                guard let button else { return }
+                self.presentPanel(relativeTo: button,
+                                  state: self.lastState ?? state,
+                                  mode: self.lastMode,
+                                  health: self.lastHealth ?? health,
+                                  topApps: rows)
+            } else if !self.showingWeek, !self.isShowingContextMenu, changed {
+                self.applyRows(rows)
+            }
+        }
+    }
+
+    private func presentPanel(relativeTo button: NSStatusBarButton, state: BatteryState, mode: PercentageMode,
+                              health: BatteryHealthInfo, topApps: [TopEnergyApp]) {
+        guard isVisible, !isPanelPresented else { return }
         showingWeek = false
+        let sig = Self.rowSignature(topApps)
+        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
         let cardView: NSView
-        if let ready = prepared, ready.mode == mode, ready.state == state, ready.health == health {
+        if let ready = prepared,
+           ready.mode == mode,
+           ready.supportsHighPower == state.supportsHighPower,
+           ready.hasBattery == state.hasBattery,
+           ready.reduceTransparency == reduceTransparency,
+           ready.rowSignature == sig {
             cardView = ready.card
+            panelStack = ready.stack
+            pctLabel = ready.pctLabel
+            sourceLabel = ready.sourceLabel
+            metaLabel = ready.metaLabel
+            launchButton = ready.launchButton
+            energyBadges = ready.energyBadges
+            launchButton?.isOn = readLaunchAtLogin?() ?? LaunchAtLogin.isEnabled
+            updateLiveLabels(state: state, health: health)
+            ready.stack.layoutSubtreeIfNeeded()
+            let updatedHeight = ceil(max(ready.stack.fittingSize.height + 26.0, minCardHeight))
+            if cardView.frame.height != updatedHeight {
+                cardView.setFrameSize(NSSize(width: panelWidth, height: updatedHeight))
+            }
         } else {
             (cardView, _) = buildContentView(state: state, health: health, topApps: topApps, mode: mode)
         }
@@ -1077,27 +1626,17 @@ final class BatteryPanelController {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         installCard(cardView, at: cardFrame)
-        let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        panel.alphaValue = reduced ? 1 : 0
+        panel.alphaValue = 1.0
+        panel.displayIfNeeded()
         CATransaction.commit()
 
         panel.orderFrontRegardless()
         panel.makeKey()
-        isVisible = true
-        // The system highlight starts with the session. Count layout time
-        // against its budget instead of starting a second full fade afterwards.
-        let now = CACurrentMediaTime()
-        let duration = MenuMotion.remaining(since: usesSystemMenuTracking ? started : now, now: now, reduced: reduced)
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = duration
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            onVisibilityChanged?(true)
-            panel.animator().alphaValue = 1.0
-        }
+        isPanelPresented = true
+        onVisibilityChanged?(true)
 
         installDismissMonitors(anchorButton: button)
         Task { @MainActor in await WeekView.preload() }
-        if refresh && state.hasBattery { reloadPanelContents() }
     }
 
     private func installCard(_ card: NSView, at frame: NSRect) {
@@ -1142,29 +1681,19 @@ final class BatteryPanelController {
         relayout()
     }
 
-    func relayout(animated: Bool = true) {
-        guard isVisible, let stack = panelStack else { return }
+    func relayout(animated: Bool = false) {
+        guard isVisible, isPanelPresented, let stack = panelStack else { return }
         stack.layoutSubtreeIfNeeded()
         let size = NSSize(width: panelWidth, height: ceil(max(stack.fittingSize.height + 26, minCardHeight)))
         let target = NSRect(x: cardScreenFrame.origin.x, y: cardScreenFrame.maxY - size.height, width: size.width, height: size.height)
         guard target != cardScreenFrame else { return }
         cardScreenFrame = target
         let windowFrame = PanelShadowContainerView.windowFrame(for: target)
-        let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        if animated && !reduced {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.18
-                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
-                ctx.allowsImplicitAnimation = true
-                panel.animator().setFrame(windowFrame, display: true)
-            }
-        } else {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            panel.setFrame(windowFrame, display: true)
-            panel.contentView?.layoutSubtreeIfNeeded()
-            CATransaction.commit()
-        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        panel.setFrame(windowFrame, display: true)
+        panel.contentView?.layoutSubtreeIfNeeded()
+        CATransaction.commit()
     }
 
     private func showAppContextMenu(for entry: TopEnergyApp, event: NSEvent, in view: NSView) {
@@ -1207,29 +1736,29 @@ final class BatteryPanelController {
         isShowingContextMenu = false
     }
 
-    func close(animated: Bool = true) {
+    func close(animated: Bool = false) {
         guard isVisible else { return }
+        pendingShowFallback?.cancel()
+        pendingShowFallback = nil
         isVisible = false
+        isPanelPresented = false
         visibilityToken += 1
         let token = visibilityToken
         activeMenuProxies.removeAll()
         removeDismissMonitors()
-        let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = reduced || !animated ? 0 : MenuMotion.duration
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
-            self.onVisibilityChanged?(false)
-            panel.animator().alphaValue = 0.0
-        }, completionHandler: { [weak self] in
-            guard let self, !self.isVisible, self.visibilityToken == token else { return }
-            self.panel.orderOut(nil)
-            self.panel.contentView = nil
-            self.showingWeek = false
-            self.panel.alphaValue = 1.0
-            if let state = self.lastState, let health = self.lastHealth {
-                self.prepare(state: state, mode: self.lastMode, health: health)
-            }
-        })
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        onVisibilityChanged?(false)
+        panel.orderOut(nil)
+        panel.contentView = nil
+        showingWeek = false
+        panel.alphaValue = 1.0
+        CATransaction.commit()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.isVisible, self.visibilityToken == token,
+                  let state = self.lastState, let health = self.lastHealth else { return }
+            self.prepare(state: state, mode: self.lastMode, health: health)
+        }
     }
 
     private func computeCardFrame(anchorButton: NSStatusBarButton, size: NSSize) -> NSRect {
@@ -1511,12 +2040,13 @@ final class BatteryPanelController {
             emptyLbl.lineBreakMode = .byWordWrapping
             addInsetView(emptyLbl, afterSpacing: 10)
         } else {
+            let metrics = EnergyRowMetrics.forCount(topApps.count)
             let energyHdr = makeLabel(L.text("high"), size: 12.5, weight: .semibold, color: .secondaryLabelColor)
-            addInsetView(energyHdr, afterSpacing: 5)
+            addInsetView(energyHdr, afterSpacing: metrics.headerSpacing)
 
             for (idx, entry) in topApps.enumerated() {
                 let row = InteractiveHoverRow()
-                row.cornerRadius = 8
+                row.cornerRadius = metrics.cornerRadius
                 row.onClick = { [weak self] in
                     if let app = entry.app, !app.isTerminated {
                         self?.onActivateApp?(app)
@@ -1536,33 +2066,36 @@ final class BatteryPanelController {
                 iv.imageScaling = .scaleProportionallyUpOrDown
                 iv.translatesAutoresizingMaskIntoConstraints = false
 
-                let nameLbl = makeLabel(entry.name, size: 13.0, weight: .regular, color: .labelColor)
+                let nameLbl = makeLabel(entry.name, size: metrics.nameFontSize, weight: .regular, color: .labelColor)
                 nameLbl.translatesAutoresizingMaskIntoConstraints = false
+                nameLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
                 let pctStr = entry.cpuPercent >= 10
                     ? "\(Int(round(entry.cpuPercent)))%"
                     : String(format: "%.1f%%", locale: L.locale, entry.cpuPercent)
                 let valLbl = NSTextField(labelWithString: pctStr)
-                valLbl.font = NSFont.monospacedDigitSystemFont(ofSize: 12.0, weight: .medium)
+                valLbl.font = NSFont.monospacedDigitSystemFont(ofSize: metrics.valueFontSize, weight: .medium)
                 valLbl.textColor = .secondaryLabelColor
                 valLbl.translatesAutoresizingMaskIntoConstraints = false
+                valLbl.setContentCompressionResistancePriority(.required, for: .horizontal)
+                valLbl.setContentHuggingPriority(.required, for: .horizontal)
 
                 row.addSubview(iv)
                 row.addSubview(nameLbl)
                 row.addSubview(valLbl)
                 NSLayoutConstraint.activate([
-                    row.heightAnchor.constraint(equalToConstant: 26),
+                    row.heightAnchor.constraint(equalToConstant: metrics.rowHeight),
                     iv.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 6),
                     iv.centerYAnchor.constraint(equalTo: row.centerYAnchor),
-                    iv.widthAnchor.constraint(equalToConstant: 18),
-                    iv.heightAnchor.constraint(equalToConstant: 18),
-                    nameLbl.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: 8),
+                    iv.widthAnchor.constraint(equalToConstant: metrics.iconSize),
+                    iv.heightAnchor.constraint(equalToConstant: metrics.iconSize),
+                    nameLbl.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: metrics.iconTextGap),
                     nameLbl.centerYAnchor.constraint(equalTo: row.centerYAnchor),
                     valLbl.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -6),
                     valLbl.centerYAnchor.constraint(equalTo: row.centerYAnchor),
                     nameLbl.trailingAnchor.constraint(lessThanOrEqualTo: valLbl.leadingAnchor, constant: -8),
                 ])
-                addRowView(row, afterSpacing: idx == topApps.count - 1 ? 9 : 2)
+                addRowView(row, afterSpacing: idx == topApps.count - 1 ? metrics.bottomSpacing : metrics.rowSpacing)
             }
         }
 
@@ -1589,10 +2122,57 @@ final class BatteryPanelController {
             self?.onOpenActivityMonitor?()
         }, afterSpacing: 2)
 
-        addRowView(makeActionRow(L.text("settings")) { [weak self] in
+        let bottomRow = NSView()
+        bottomRow.translatesAutoresizingMaskIntoConstraints = false
+        let settingsRow = makeActionRow(L.text("settings")) { [weak self] in
             self?.close()
             self?.onOpenBatterySettings?()
-        }, afterSpacing: 0)
+        }
+        settingsRow.translatesAutoresizingMaskIntoConstraints = false
+
+        let loginBtn = LaunchAtLoginButton()
+        loginBtn.translatesAutoresizingMaskIntoConstraints = false
+        loginBtn.isOn = readLaunchAtLogin?() ?? LaunchAtLogin.isEnabled
+        loginBtn.toolTip = L.text("launchAtLogin")
+        loginBtn.setAccessibilityRole(.button)
+        loginBtn.setAccessibilityLabel(L.text("launchAtLogin"))
+        launchButton = loginBtn
+        loginBtn.onClick = { [weak self, weak loginBtn] in
+            guard let loginBtn else { return }
+            let next = !loginBtn.isOn
+            let finalState = self?.onToggleLaunchAtLogin?(next) ?? next
+            loginBtn.isOn = finalState
+        }
+
+        let quitBtn = PowerQuitButton()
+        quitBtn.translatesAutoresizingMaskIntoConstraints = false
+        quitBtn.toolTip = L.text("quitJoulelet")
+        quitBtn.setAccessibilityRole(.button)
+        quitBtn.setAccessibilityLabel(L.text("quitJoulelet"))
+        quitBtn.onClick = { [weak self] in
+            self?.close()
+            self?.onQuit?()
+        }
+
+        bottomRow.addSubview(settingsRow)
+        bottomRow.addSubview(loginBtn)
+        bottomRow.addSubview(quitBtn)
+        NSLayoutConstraint.activate([
+            bottomRow.heightAnchor.constraint(equalToConstant: 28),
+            settingsRow.leadingAnchor.constraint(equalTo: bottomRow.leadingAnchor),
+            settingsRow.topAnchor.constraint(equalTo: bottomRow.topAnchor),
+            settingsRow.bottomAnchor.constraint(equalTo: bottomRow.bottomAnchor),
+            settingsRow.trailingAnchor.constraint(equalTo: loginBtn.leadingAnchor, constant: -6),
+            loginBtn.trailingAnchor.constraint(equalTo: quitBtn.leadingAnchor, constant: -6),
+            loginBtn.centerYAnchor.constraint(equalTo: bottomRow.centerYAnchor),
+            loginBtn.widthAnchor.constraint(equalToConstant: 28),
+            loginBtn.heightAnchor.constraint(equalToConstant: 28),
+            quitBtn.trailingAnchor.constraint(equalTo: bottomRow.trailingAnchor, constant: -2),
+            quitBtn.centerYAnchor.constraint(equalTo: bottomRow.centerYAnchor),
+            quitBtn.widthAnchor.constraint(equalToConstant: 28),
+            quitBtn.heightAnchor.constraint(equalToConstant: 28),
+        ])
+        addRowView(bottomRow, afterSpacing: 0)
 
     }
 
@@ -1636,6 +2216,11 @@ final class MenuBarHighlightPill: NSVisualEffectView {
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsLayout = true
+    }
+
     override func layout() {
         super.layout()
         CATransaction.begin()
@@ -1659,6 +2244,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var highlightPill: MenuBarHighlightPill?
     private var powerSourceRunLoopSource: CFRunLoopSource?
+    private var appearanceObservation: NSKeyValueObservation?
+    private var lastAppearanceDark: Bool?
     private var lastState: BatteryState?
     private let panelController = BatteryPanelController()
 
@@ -1672,21 +2259,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        migrateLegacyPreferencesIfNeeded()
+        LaunchAtLogin.enableByDefaultIfNeeded()
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.autosaveName = "Joulelet"
+        statusItem.isVisible = true
         if let button = statusItem.button {
             button.setAccessibilityLabel("Joulelet")
             button.imagePosition = .imageOnly
             button.imageScaling = .scaleNone
-            button.clipsToBounds = false
+            button.wantsLayer = true
+            button.layer?.backgroundColor = NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 1.0 / 255.0).cgColor
+            let isDarkAppearance: (NSAppearance) -> Bool = { appearance in
+                let match = appearance.bestMatch(from: [.darkAqua, .vibrantDark, .aqua, .vibrantLight])
+                return match == .darkAqua || match == .vibrantDark
+            }
+            lastAppearanceDark = isDarkAppearance(button.effectiveAppearance)
+            appearanceObservation = button.observe(\.effectiveAppearance, options: [.new]) { [weak self] btn, _ in
+                let dark = isDarkAppearance(btn.effectiveAppearance)
+                DispatchQueue.main.async {
+                    guard let self, self.lastAppearanceDark != dark else { return }
+                    self.lastAppearanceDark = dark
+                    self.updateDisplay(force: true)
+                }
+            }
             configureMenuTracking(button)
         }
 
         panelController.onToggleLowPower = { [weak self] in self?.toggleLowPowerMode() }
         panelController.onSelectEnergyMode = { [weak self] target in self?.selectEnergyMode(target) }
         panelController.onModeChange = { [weak self] on in self?.mode = on }
+        panelController.readLaunchAtLogin = { LaunchAtLogin.isEnabled }
+        panelController.onToggleLaunchAtLogin = { enable in LaunchAtLogin.setEnabled(enable) }
         panelController.onOpenActivityMonitor = { [weak self] in self?.openActivityMonitorEnergy() }
         panelController.onOpenBatterySettings = { [weak self] in self?.openBatterySettings() }
+        panelController.onQuit = { NSApp.terminate(nil) }
         panelController.onActivateApp = { app in
             if let url = app.bundleURL {
                 let config = NSWorkspace.OpenConfiguration()
@@ -1736,6 +2344,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        appearanceObservation?.invalidate()
+        appearanceObservation = nil
         if let source = powerSourceRunLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
             powerSourceRunLoopSource = nil
@@ -1795,10 +2405,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         lastState = state
 
         guard let button = statusItem.button else { return }
-        let icon = JouleletRenderer.statusBarImage(for: state, mode: mode, appearance: button.effectiveAppearance)
+        let icon = JouleletRenderer.statusBarImage(for: state, mode: mode, appearance: button.effectiveAppearance, menuBarHitFill: true)
         button.image = icon
-        let desiredWidth = icon.size.width + 8
-        if statusItem.length != desiredWidth { statusItem.length = desiredWidth }
+        if statusItem.length != icon.size.width {
+            statusItem.length = icon.size.width
+        }
 
         button.toolTip = panelController.isShown ? nil : tooltipText(for: state)
         panelController.refreshIfShown(state: state, mode: mode)
@@ -1814,7 +2425,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let button = statusItem.button,
               let host = button.window?.contentView else { return }
         if !visible {
-            highlightPill?.animator().alphaValue = 0
+            highlightPill?.alphaValue = 0
+            highlightPill?.isHidden = true
             return
         }
         let pill: MenuBarHighlightPill
@@ -1828,7 +2440,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 host.addSubview(created, positioned: .below, relativeTo: button)
             }
-            created.alphaValue = 0
+            created.alphaValue = 1
             highlightPill = created
             pill = created
         }
@@ -1836,9 +2448,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let pillY = round((host.bounds.height - pillH) / 2.0)
         pill.frame = NSRect(x: 0.0, y: pillY, width: host.bounds.width, height: pillH)
         pill.isHidden = false
+        pill.alphaValue = 1
         pill.needsLayout = true
         pill.layoutSubtreeIfNeeded()
-        if pill.alphaValue != 1 { pill.animator().alphaValue = 1 }
     }
 
     private func tooltipText(for state: BatteryState) -> String {
@@ -1880,6 +2492,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let defaultsProc = Process()
             defaultsProc.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
             defaultsProc.arguments = ["write", "com.apple.ActivityMonitor", "SelectedTab", "-int", "2"]
+            defaultsProc.standardOutput = FileHandle.nullDevice
+            defaultsProc.standardError = FileHandle.nullDevice
             if (try? defaultsProc.run()) != nil { defaultsProc.waitUntilExit() }
 
             let url = URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app")
@@ -1912,6 +2526,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSWorkspace.shared.open(url)
         }
     }
+
+    private func migrateLegacyPreferencesIfNeeded() {
+        let defaults = UserDefaults.standard
+        guard defaults.object(forKey: "percentageMode") == nil,
+              let legacy = UserDefaults(suiteName: "com.local.classicbattery") else { return }
+        if let saved = legacy.string(forKey: "percentageMode"), let migrated = PercentageMode(rawValue: saved) {
+            mode = migrated
+        } else if legacy.object(forKey: "showPercent") != nil {
+            mode = legacy.bool(forKey: "showPercent") ? .beside : .hidden
+        }
+    }
 }
 
 #if compiler(>=6.4)
@@ -1935,8 +2560,7 @@ extension AppDelegate: NSStatusItemExpandedInterfaceDelegate {
 do {
     let support = try FileManager.default.url(for: .applicationSupportDirectory,
         in: .userDomainMask, appropriateFor: nil, create: true)
-    // Keep the lock and preferences domain shared with pre-rename installations.
-    guard try claimInstance(in: support.appendingPathComponent("ClassicBattery")) else {
+    guard try claimInstance(in: support.appendingPathComponent("Joulelet")) else {
         exit(EXIT_SUCCESS)
     }
 } catch {

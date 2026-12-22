@@ -7,7 +7,7 @@ out=build/Checks.app/Contents
 mkdir -p "$out/MacOS" "$out/Resources"
 cp -R Resources/*.lproj "$out/Resources/"
 cp Info.plist "$out/Info.plist"
-plutil -replace CFBundleIdentifier -string com.local.classicbattery.tests "$out/Info.plist"
+plutil -replace CFBundleIdentifier -string io.github.dmitriymladinov.joulelet.tests "$out/Info.plist"
 plutil -replace CFBundleExecutable -string Checks "$out/Info.plist"
 plutil -replace CFBundleName -string Checks "$out/Info.plist"
 plutil -replace CFBundleDisplayName -string Checks "$out/Info.plist"

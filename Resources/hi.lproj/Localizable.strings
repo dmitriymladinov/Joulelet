@@ -48,3 +48,4 @@
 "highPower" = "हाई पावर";
 "noBattery" = "अंदरूनी बैटरी नहीं मिली";
 "quitJoulelet" = "Joulelet बंद करें";
+"launchAtLogin" = "लॉगइन पर खोलें";

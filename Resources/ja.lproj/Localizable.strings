@@ -48,3 +48,4 @@
 "highPower" = "高出力";
 "noBattery" = "内蔵バッテリーが検出されませんでした";
 "quitJoulelet" = "Jouleletを終了";
+"launchAtLogin" = "ログイン時に開く";

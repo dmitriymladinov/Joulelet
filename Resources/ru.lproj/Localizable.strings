@@ -48,3 +48,4 @@
 "highPower" = "Высокая мощность";
 "noBattery" = "Встроенный аккумулятор не обнаружен";
 "quitJoulelet" = "Выйти из Joulelet";
+"launchAtLogin" = "Запуск при входе";
