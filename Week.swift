@@ -261,7 +261,7 @@ struct WeekView: View {
                         }
                         .buttonStyle(.plain)
                         .overlay {
-                            DayPress(hint: "\(days[i].date) · \(info)\n\(L.text(i == index ? "hourly" : "gesture"))") { detail in
+                            DayPress { detail in
                                 activateDay(i, current: index, days: days, detail: detail)
                             }
                         }

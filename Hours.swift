@@ -4,7 +4,6 @@ import SwiftUI
 
 // An AppKit hit target receives pressure stages before SwiftUI finishes a click.
 struct DayPress: NSViewRepresentable {
-    let hint: String
     let action: (Bool) -> Void
     func makeNSView(context: Context) -> Target {
         let view = Target()
@@ -14,7 +13,7 @@ struct DayPress: NSViewRepresentable {
     }
     func updateNSView(_ view: Target, context: Context) {
         view.action = action
-        view.toolTip = hint
+        view.toolTip = nil
     }
 
     final class Target: NSView {
