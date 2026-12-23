@@ -30,7 +30,7 @@ Open the generated DMG and drag Joulelet to Applications. Launch it and look for
 
 - Choose whether to show the percentage inside the battery, beside it or nowhere.
 - Toggle Launch at Login or quit the app using the circular buttons in the bottom-right corner.
-- Open the charts tab and double-click or force-click a day for hourly screen time and battery levels at 15-minute intervals. Use the week button to return.
+- Open the charts tab and click the selected day (or double-click or force-click any day) for hourly screen time and battery levels at 15-minute intervals. Use the week button to return.
 - Power controls depend on the hardware. A change may require administrator approval. Joulelet does not install a privileged helper.
 - The app follows macOS language preferences. It includes English, Russian, Simplified Chinese, Japanese, Korean, Hindi, German, French, Spanish and Brazilian Portuguese. English is the fallback.
 

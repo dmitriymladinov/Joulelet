@@ -239,7 +239,7 @@ private struct Plot: View {
                 context.fill(Path(roundedRect: CGRect(x: x, y: y, width: w, height: h), cornerRadius: radius), with: .color(color))
             }
             if let focus {
-                rect(CGFloat(focus) * step, 0, step, height, (screen ? blue : green).opacity(0.20), 2)
+                rect(CGFloat(focus) * step, 0, step, height, (screen ? blue : green).opacity(0.30), 2)
             }
             for n in 0...4 {
                 rect(0, CGFloat(n) * height / 4, size.width, 0.5, grid)
@@ -270,7 +270,7 @@ private struct Plot: View {
             }
             for (i, hour) in hours.enumerated() {
                 let x = CGFloat(i) * step
-                let alpha = focus == nil || focus == i ? 1.0 : 0.60
+                let alpha = focus == nil || focus == i ? 1.0 : 0.46
                 if screen {
                     guard let s = hour.screen, s > 0 else { continue }
                     let h = max(1, height * min(1, CGFloat(s) / 3600))

@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum PercentageMode: String, CaseIterable {
-    case beside, hidden, inside
+    case hidden, beside, inside
 
     static func saved(in defaults: UserDefaults = .standard) -> Self {
         if let value = defaults.string(forKey: "percentageMode"), let mode = Self(rawValue: value) {

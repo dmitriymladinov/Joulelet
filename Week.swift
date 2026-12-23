@@ -192,6 +192,17 @@ struct WeekView: View {
         return "\(label), \(days[i].date)"
     }
 
+    static func shouldOpenHours(tapped: Int, selected: Int, detail: Bool) -> Bool {
+        detail || tapped == selected
+    }
+
+    private func activateDay(_ i: Int, current: Int, days: [UsageDay], detail: Bool) {
+        select(i, days)
+        if Self.shouldOpenHours(tapped: i, selected: current, detail: detail) {
+            showHours(true)
+        }
+    }
+
     private func select(_ i: Int, _ days: [UsageDay]) {
         guard days.indices.contains(i) else { return }
         selected = i == 6 ? nil : days[i].id
@@ -227,12 +238,12 @@ struct WeekView: View {
                     ForEach(days.indices, id: \.self) { i in
                         let value = values[i]
                         let info = screen ? days[i].screenText : days[i].energyText
-                        Button { select(i, days) } label: {
+                        Button { activateDay(i, current: index, days: days, detail: false) } label: {
                             VStack(spacing: 5) {
                                 ZStack(alignment: .bottom) {
                                     if let value {
                                         UnevenRoundedRectangle(topLeadingRadius: 5, topTrailingRadius: 5)
-                                            .fill(color.opacity(i == index ? 1 : 0.84))
+                                            .fill(color.opacity(i == index ? 1 : 0.72))
                                             .frame(width: 21, height: value == 0 ? 0 : max(2, height * CGFloat(value) / CGFloat(step * 3)))
                                     } else {
                                         Text("–").foregroundStyle(Color.primary.opacity(0.70)).padding(.bottom, 2)
@@ -241,7 +252,7 @@ struct WeekView: View {
                                 .frame(maxWidth: .infinity).frame(height: height, alignment: .bottom)
                                 Text(days[i].weekday)
                                     .font(.system(size: 11, weight: i == index ? .bold : .medium))
-                                    .foregroundStyle(Color.primary.opacity(i == index ? 1 : 0.84))
+                                    .foregroundStyle(Color.primary.opacity(i == index ? 1 : 0.76))
                                     .lineLimit(1).minimumScaleFactor(0.75).frame(width: 34, height: 18)
                             }
                             .frame(maxWidth: .infinity)
@@ -250,9 +261,8 @@ struct WeekView: View {
                         }
                         .buttonStyle(.plain)
                         .overlay {
-                            DayPress(hint: "\(days[i].date) · \(info)\n\(L.text("gesture"))") { detail in
-                                select(i, days)
-                                if detail { showHours(true) }
+                            DayPress(hint: "\(days[i].date) · \(info)\n\(L.text(i == index ? "hourly" : "gesture"))") { detail in
+                                activateDay(i, current: index, days: days, detail: detail)
                             }
                         }
                         .accessibilityAction(named: L.text("hourly")) { select(i, days); showHours(true) }
@@ -265,7 +275,7 @@ struct WeekView: View {
                     GeometryReader { area in
                         let column = area.size.width / CGFloat(days.count)
                         RoundedRectangle(cornerRadius: 6)
-                            .fill(color.opacity(0.16))
+                            .fill(color.opacity(0.24))
                             .frame(width: column, height: area.size.height)
                             .offset(x: CGFloat(index) * column)
                             .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 1), value: index)
