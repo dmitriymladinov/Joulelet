@@ -23,14 +23,29 @@ struct PercentagePicker: View {
             isPluggedIn: false, isCharged: false, isLowPowerMode: false, timeRemainingMinutes: nil), mode: $0)
     }
 
+    private static let iconHeight: CGFloat = 12
+    private static let segmentPadding: CGFloat = 22
+    private static let segmentWidths: [CGFloat] = samples.map { img in
+        let scaledW = img.size.height > 0 ? img.size.width * (iconHeight / img.size.height) : 22
+        return ceil(scaledW) + segmentPadding
+    }
+    private static let segmentOffsets: [CGFloat] = {
+        var x: CGFloat = 0
+        return segmentWidths.map { w in
+            defer { x += w }
+            return x
+        }
+    }()
+
     var body: some View {
+        let selectedIndex = PercentageMode.allCases.firstIndex(of: selection) ?? 0
         HStack(spacing: 6) {
             Text(L.text("percent")).font(.system(size: 13.5)).lineLimit(1).minimumScaleFactor(0.85)
             Spacer(minLength: 0)
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.primary.opacity(scheme == .dark ? 0.20 : 0.12))
-                    .frame(width: 54, height: 24)
-                    .offset(x: CGFloat(PercentageMode.allCases.firstIndex(of: selection) ?? 0) * 54)
+                    .frame(width: Self.segmentWidths[selectedIndex], height: 24)
+                    .offset(x: Self.segmentOffsets[selectedIndex])
                     .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.94), value: selection)
                 HStack(spacing: 0) {
                     ForEach(PercentageMode.allCases.indices, id: \.self) { i in
@@ -41,9 +56,10 @@ struct PercentagePicker: View {
                             change(mode)
                         } label: {
                             Image(nsImage: Self.samples[i]).renderingMode(.template)
-                                .resizable().scaledToFit().frame(maxWidth: 44, maxHeight: 12)
+                                .resizable().scaledToFit().frame(height: Self.iconHeight)
+                                .offset(x: mode == .beside ? 0 : 0.5)
                                 .foregroundStyle(.primary.opacity(selection == mode || hover == mode ? 1 : 0.62))
-                                .frame(width: 54, height: 24).contentShape(Rectangle())
+                                .frame(width: Self.segmentWidths[i], height: 24).contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .help(L.text(mode.rawValue))
