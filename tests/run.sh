@@ -1,9 +1,15 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-[[ "$(uname -m)" == arm64 ]] || { echo "Run these tests on Apple silicon in a native shell."; exit 1; }
+arch="${1:-${ARCH:-$(uname -m)}}"
+case "$arch" in
+    arm64) ;;
+    x86_64|intel) arch="x86_64" ;;
+    *) echo "Unsupported architecture: $arch (use arm64 or x86_64)" >&2; exit 1 ;;
+esac
 mkdir -p build
-out=build/Checks.app/Contents
+out="build/Checks-$arch.app/Contents"
+rm -rf "build/Checks-$arch.app"
 mkdir -p "$out/MacOS" "$out/Resources"
 cp -R Resources/*.lproj "$out/Resources/"
 cp Info.plist "$out/Info.plist"
@@ -25,7 +31,8 @@ extension WeekView {
     }
 }
 SWIFT
-xcrun swiftc -target arm64-apple-macosx14.0 -D UI_TESTS build/main.swift Presentation.swift build/Fixture.swift Hours.swift Localization.swift InstanceLock.swift -o "$out/MacOS/Checks"
+xcrun swiftc -target "$arch-apple-macosx14.0" -D UI_TESTS build/main.swift Presentation.swift build/Fixture.swift Hours.swift Localization.swift InstanceLock.swift -o "$out/MacOS/Checks"
+test "$(xcrun lipo -archs "$out/MacOS/Checks")" = "$arch"
 for lang in en ru zh-Hans ja ko hi de fr es pt-BR; do
     "$out/MacOS/Checks" "$lang" -AppleLanguages "($lang)"
 done
@@ -36,14 +43,14 @@ if [[ "${CHECK_LEGACY:-0}" = 1 ]]; then
         -e 's/#if compiler(>=6.4)/#if false/g' build/main.swift > build/legacy.swift
     mkdir -p build/legacy
     mv build/legacy.swift build/legacy/main.swift
-    xcrun swiftc -target arm64-apple-macosx14.0 -D UI_TESTS build/legacy/main.swift Presentation.swift build/Fixture.swift Hours.swift Localization.swift InstanceLock.swift -o "$out/MacOS/Checks"
+    xcrun swiftc -target "$arch-apple-macosx14.0" -D UI_TESTS build/legacy/main.swift Presentation.swift build/Fixture.swift Hours.swift Localization.swift InstanceLock.swift -o "$out/MacOS/Checks"
     for lang in en ru zh-Hans ja ko hi de fr es pt-BR; do
         "$out/MacOS/Checks" "$lang" -AppleLanguages "($lang)"
     done
 fi
-xcrun swiftc -target arm64-apple-macosx14.0 Week.swift Hours.swift Localization.swift tests/main.swift -o "$out/MacOS/Checks"
+xcrun swiftc -target "$arch-apple-macosx14.0" Week.swift Hours.swift Localization.swift tests/main.swift -o "$out/MacOS/Checks"
 "$out/MacOS/Checks" -AppleLanguages '(ru)'
-xcrun swiftc -target arm64-apple-macosx14.0 Week.swift Hours.swift Localization.swift tests/force/main.swift -o build/test-force
-build/test-force
-xcrun swiftc -target arm64-apple-macosx14.0 InstanceLock.swift tests/lock/main.swift -o build/test-lock
-build/test-lock
+xcrun swiftc -target "$arch-apple-macosx14.0" Week.swift Hours.swift Localization.swift tests/force/main.swift -o "build/test-force-$arch"
+"build/test-force-$arch"
+xcrun swiftc -target "$arch-apple-macosx14.0" InstanceLock.swift tests/lock/main.swift -o "build/test-lock-$arch"
+"build/test-lock-$arch"

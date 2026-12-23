@@ -1,6 +1,6 @@
 # Joulelet
 
-Joulelet is a free menu bar utility for Mac notebooks. It shows battery level, charging status, estimated time remaining and seven days of battery and screen history. It requires a Mac with Apple silicon and macOS 14 or later.
+Joulelet is a free menu bar utility for Mac notebooks. It shows battery level, charging status, estimated time remaining and seven days of battery and screen history. It supports Apple silicon and Intel Macs running macOS 14 or later.
 
 ## Screenshots
 
@@ -19,6 +19,8 @@ git clone https://github.com/dmitriymladinov/Joulelet.git
 cd Joulelet
 ./build.sh
 ```
+
+`./build.sh` builds for your current Mac architecture (`arm64` or `x86_64`). You can also pass `arm64`, `x86_64`, or `all` to build a specific disk image or both.
 
 The first build installs two Python packages in a local virtual environment for the disk image layout. The app itself does not need Python.
 
@@ -47,9 +49,11 @@ CHECK_LEGACY=1 ./tests/run.sh
 ./tests/verify-dmg.sh
 ```
 
+Pass `arm64`, `x86_64`, or `all` to `./tests/verify-dmg.sh`, and `arm64` or `x86_64` to `./tests/run.sh` (running `x86_64` tests on Apple silicon requires Rosetta 2).
+
 The legacy checks exercise the older visual style on the current Mac. They do not replace testing on earlier macOS releases.
 
-The build creates `dist/Joulelet.app` and a versioned DMG with an ad hoc signed app. Gatekeeper may block downloaded copies. To sign a release, set `DEVELOPER_ID` to your Developer ID Application identity in Keychain. Setting `NOTARY_PROFILE` as well submits the signed DMG to Apple and staples the ticket.
+The build creates `dist/Joulelet.app` (or `dist/intel/Joulelet.app` for Intel) and a versioned DMG with an ad hoc signed app. Gatekeeper may block downloaded copies. To sign a release, set `DEVELOPER_ID` to your Developer ID Application identity in Keychain. Setting `NOTARY_PROFILE` as well submits the signed DMG to Apple and staples the ticket.
 
 ## Support Joulelet
 
