@@ -1506,7 +1506,7 @@ final class BatteryPanelController {
         pctLabel?.stringValue = state.percentageText
         sourceLabel?.stringValue = powerSourceText(for: state)
         if let health {
-            metaLabel?.stringValue = metadataText(for: state, health: health)
+            applyMetaText(metadataText(for: state, health: health))
         }
     }
 
@@ -1546,7 +1546,7 @@ final class BatteryPanelController {
             guard let self, self.isVisible, self.visibilityToken == token, let current = self.lastState else { return }
             self.lastHealth = health
             guard self.isPanelPresented else { return }
-            self.metaLabel?.stringValue = self.metadataText(for: current, health: health)
+            self.applyMetaText(self.metadataText(for: current, health: health))
             if !self.showingWeek { self.relayout() }
         }
         lastHealth = health
@@ -1820,6 +1820,26 @@ final class BatteryPanelController {
         return parts.isEmpty ? "—" : parts.joined(separator: " · ")
     }
 
+    private func fittedMetaFont(for text: String) -> NSFont {
+        let maxWidth = panelWidth - 34
+        var size: CGFloat = 11.5
+        while size > 8.0 {
+            let font = NSFont.systemFont(ofSize: size, weight: .regular)
+            if (text as NSString).size(withAttributes: [.font: font]).width <= maxWidth {
+                return font
+            }
+            size -= 0.25
+        }
+        return NSFont.systemFont(ofSize: 8.0, weight: .regular)
+    }
+
+    private func applyMetaText(_ text: String, to label: NSTextField? = nil) {
+        let target = label ?? metaLabel
+        let display = text.isEmpty ? "—" : text
+        target?.font = fittedMetaFont(for: display)
+        target?.stringValue = display
+    }
+
     private func makeLabel(_ text: String, size: CGFloat, weight: NSFont.Weight, color: NSColor) -> NSTextField {
         let lbl = NSTextField(labelWithString: text)
         lbl.font = NSFont.systemFont(ofSize: size, weight: weight)
@@ -1970,13 +1990,16 @@ final class BatteryPanelController {
         sourceLbl.preferredMaxLayoutWidth = panelWidth - 32
         self.sourceLabel = sourceLbl
 
-        // Wrap long translations, including the service recommendation.
+        // Keep metadata on one crisp line, scaling font slightly when translations run wide.
         let metaText = metadataText(for: state, health: health)
         addInsetView(sourceLbl, afterSpacing: 3)
-        let healthLbl = makeLabel(metaText.isEmpty ? "—" : metaText, size: 11.5, weight: .regular, color: .tertiaryLabelColor)
-        healthLbl.maximumNumberOfLines = 0
-        healthLbl.lineBreakMode = .byWordWrapping
-        healthLbl.preferredMaxLayoutWidth = panelWidth - 32
+        let healthLbl = makeLabel("", size: 11.5, weight: .regular, color: .tertiaryLabelColor)
+        healthLbl.maximumNumberOfLines = 1
+        healthLbl.usesSingleLineMode = true
+        healthLbl.lineBreakMode = .byTruncatingTail
+        healthLbl.allowsDefaultTighteningForTruncation = true
+        healthLbl.heightAnchor.constraint(greaterThanOrEqualToConstant: 14).isActive = true
+        applyMetaText(metaText, to: healthLbl)
         self.metaLabel = healthLbl
         addInsetView(healthLbl, afterSpacing: 11)
 

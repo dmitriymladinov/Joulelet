@@ -79,6 +79,10 @@ extension BatteryPanelController {
         }
         let loginBtn = findLogin(stack)
         let quitBtn = findQuit(stack)
+        if let meta = metaLabel {
+            precondition(meta.maximumNumberOfLines == 1 && meta.bounds.height <= 18,
+                         "Metadata wrapped onto multiple lines: \(meta.stringValue) height=\(meta.bounds.height)")
+        }
         precondition(loginBtn != nil && loginBtn?.toolTip == L.text("launchAtLogin"))
         precondition(quitBtn != nil && quitBtn?.toolTip == L.text("quitJoulelet"))
         precondition(loginBtn?.isAccessibilityElement() == true && quitBtn?.isAccessibilityElement() == true)
